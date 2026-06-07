@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ChatGPT GUI</title>
+  <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.14.1/dist/cdn.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/highlight.js@11.9.0/styles/github-dark.min.css">
+  <script src="https://cdn.jsdelivr.net/npm/highlight.js@11.9.0/lib/highlight.min.js"></script>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css">
+  <script src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/contrib/auto-render.min.js"></script>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <div id="app" x-data="chatApp()" x-init="init()">
+    <div class="layout">
+      <!-- Sidebar -->
+      <aside class="sidebar" :style="{ width: sidebarWidth + 'px' }">
+        <div class="sidebar-header">
+          <div class="logo">C</div>
+          <div class="header-text">
+            <div class="title">ChatGPT</div>
+            <div class="subtitle" x-text="currentModel || '未连接'"></div>
+          </div>
+        </div>
+        <button class="new-chat-btn" @click="newSession()">+ 新建会话</button>
+        <div class="section-label">会话</div>
+        <div class="session-list" id="session-tree">
+          <template x-for="s in flattenSessions()" :key="s.name + s.type">
+            <div>
+              <!-- Topic group header -->
+              <div x-show="s.type === 'topic'" class="session-item topic"
+                   @click="s._collapsed = !s._collapsed"
+                   :style="{ paddingLeft: (s._depth * 12 + 10) + 'px' }">
+                <span class="session-icon" x-text="s._collapsed ? '▶' : '▼'"></span>
+                <span class="session-name" x-text="s.name.split('/').pop()"></span>
+                <span class="session-badge" x-text="s.count" x-show="s.count > 0"></span>
+              </div>
+              <!-- Session item -->
+              <div x-show="s.type === 'session' && !isCollapsed(s)"
+                   class="session-item" :class="{ active: s.name === currentSession }"
+                   @click="switchSession(s.name)"
+                   :style="{ paddingLeft: (s._depth * 12 + 10) + 'px' }">
+                <span class="session-icon">💬</span>
+                <span class="session-name" x-text="s.name.split('/').pop()"></span>
+                <span class="session-badge" x-text="s.count" x-show="s.count > 0"></span>
+                <span class="session-menu" @click.stop="deleteSession(s.name)">×</span>
+              </div>
+            </div>
+          </template>
+        </div>
+        <div class="section-label">
+          预设
+          <span class="refresh-link" @click="loadPresets()">刷新</span>
+        </div>
+        <div class="preset-list" x-show="presets.length > 0">
+          <template x-for="p in presets" :key="p.name">
+            <div class="model-item" :class="{ active: p.name === activePreset }"
+                 @click="switchPreset(p.name)">
+              <span class="model-dot" :class="{ on: p.name === activePreset }"></span>
+              <span x-text="p.name"></span>
+              <span class="preset-desc" x-text="p.description" x-show="p.description"></span>
+            </div>
+          </template>
+        </div>
+        <button class="settings-btn" @click="newPreset()">+ 新建预设</button>
+
+        <div class="section-label">
+          模型
+          <span class="refresh-link" @click="refreshModels()">刷新</span>
+        </div>
+        <div class="model-list">
+          <template x-for="m in models" :key="m">
+            <div class="model-item" :class="{ active: m === currentModel }"
+                 @click="switchModel(m)">
+              <span class="model-dot" :class="{ on: m === currentModel }"></span>
+              <span x-text="m"></span>
+            </div>
+          </template>
+        </div>
+        <button class="settings-btn" @click="showSettings = !showSettings">⚙️ 设置</button>
+      </aside>
+
+      <!-- Resize handle -->
+      <div class="resize-handle" @mousedown="startSidebarResize">⋮</div>
+
+      <!-- Main chat -->
+      <main class="chat">
+        <header class="chat-header">
+          <span class="chat-title" x-text="'💬 ' + currentSession"></span>
+          <span class="chat-meta">
+            · <span class="dot on"></span>
+            <span x-text="currentModel || '?'"></span>
+            · <span x-text="messages.length + ' 条'"></span>
+          </span>
+          <div class="chat-actions">
+            <button @click="exportSession('md')" title="导出 Markdown">📥</button>
+            <button @click="clearSession()" title="清空">🗑</button>
+            <button @click="showSettings = !showSettings" title="设置">⚙️</button>
+          </div>
+        </header>
+        <div class="messages" id="messages" x-ref="msgContainer">
+          <template x-for="(msg, idx) in messages" :key="idx">
+            <div class="message-row" :class="msg.role">
+              <div class="avatar" :class="msg.role"
+                   x-text="msg.role === 'user' ? 'U' : 'G'"></div>
+              <div class="bubble-wrapper">
+                <div class="bubble-meta">
+                  <span x-text="msg.role === 'user' ? '你' : 'ChatGPT'"></span>
+                  <span class="time" x-text="msg.time" x-show="msg.time"></span>
+                  <span class="edit-btn" x-show="msg.role === 'user'"
+                        @click="editMessage(idx)">✎</span>
+                  <span class="streaming-label" x-show="msg.streaming">● 生成中</span>
+                </div>
+                <div class="bubble" :class="[msg.role, { streaming: msg.streaming }]"
+                     x-html="renderMarkdown(msg.content)">
+                </div>
+              </div>
+            </div>
+          </template>
+        </div>
+        <div class="input-area">
+          <!-- Image previews -->
+          <div class="image-previews" x-show="attachedImages.length > 0">
+            <template x-for="(img, idx) in attachedImages" :key="idx">
+              <div class="image-preview-item">
+                <img :src="img.dataUrl" :alt="img.name">
+                <span class="image-preview-name" x-text="img.name"></span>
+                <button class="image-remove" @click="removeImage(idx)">×</button>
+              </div>
+            </template>
+          </div>
+          <div class="input-wrapper"
+               @paste="handleImagePaste($event)"
+               @dragover.prevent
+               @drop="handleImageDrop($event)">
+            <textarea x-model="inputText"
+                      @keydown.enter.prevent="if(!e.shiftKey) sendMessage()"
+                      @keydown.shift.enter.prevent="inputText += '\n'"
+                      placeholder="输入消息... (Enter 发送, 粘贴图片)"
+                      rows="1"
+                      :disabled="streaming"></textarea>
+            <label class="image-upload-btn" title="上传图片">
+              📎
+              <input type="file" accept="image/*" multiple
+                     @change="handleImageSelect($event)" style="display:none">
+            </label>
+            <button class="send-btn" @click="sendMessage()"
+                    :disabled="streaming || (!inputText.trim() && attachedImages.length === 0)">↑</button>
+          </div>
+        </div>
+      </main>
+
+      <!-- Resize handle -->
+      <div class="resize-handle" @mousedown="startSettingsResize" x-show="showSettings">⋮</div>
+
+      <!-- Settings -->
+      <aside class="settings" :style="{ width: settingsWidth + 'px' }" x-show="showSettings">
+        <div class="settings-header">
+          <span>⚙️ 设置</span>
+          <button @click="showSettings = false">×</button>
+        </div>
+        <div class="settings-group">
+          <label>端点</label>
+          <div class="settings-value" x-text="baseUrl || '未配置'"></div>
+        </div>
+        <div class="settings-group">
+          <label>Key</label>
+          <div class="settings-value" x-text="apiKeyMasked || '未配置'"></div>
+        </div>
+        <div class="settings-group">
+          <label>来源</label>
+          <div class="source-pills">
+            <button class="pill" :class="{ active: configSource === 'setting' }"
+                    @click="switchSource('setting')">setting.json</button>
+            <button class="pill" :class="{ active: configSource === 'config' }"
+                    @click="switchSource('config')">config</button>
+            <button class="pill" :class="{ active: configSource === 'env' }"
+                    @click="switchSource('env')">env</button>
+          </div>
+        </div>
+        <div class="settings-group">
+          <label>存储</label>
+          <div class="settings-value">~/.chatgpt_cli/sessions/</div>
+        </div>
+      </aside>
+    </div>
+  </div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
